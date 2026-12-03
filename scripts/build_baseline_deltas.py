@@ -2,50 +2,51 @@
 # SPDX-License-Identifier: MIT
 """Build the Δ fields and regional offsets for alternative anomaly baselines.
 
-See ``baselines.py`` for what Δ means and how it's applied. This script writes:
+See ``baselines.py`` for what Δ means and how it's applied, and
+``doc/baselines.md`` for the full method. This script writes:
 
     baselines/fields/delta-{field}-{baseline}.nc   (month=12, 720×1440, °C)
     baselines/fields/valid-{oisst,era5}-sst.npy    (valid-cell masks)
-    baselines/offsets.json                         (committed; region means)
+    baselines/offsets.json                         (committed; regional daily tables)
     {publish dir}/baselines/delta-*.webp, manifest.json   (the globe's copy)
 
 ``fields/`` is gitignored (the Δ grids are also uploaded to S3 for the globe);
-``offsets.json`` is small and committed, so the nightly export needs neither.
-Downloads are cached under ``baselines/raw/`` (~5 GB in all), so re-runs are
-fast.
+``offsets.json`` is committed, so the nightly export needs neither. Downloads
+are cached under ``baselines/raw/`` (~7 GB in all), so re-runs are fast; delete
+a file there to fetch its newest release.
 
-**1991–2020.** ERA5 and GFS anomalies are measured against ERA5, so their Δ
-comes from ERA5 monthly means (CDS ``reanalysis-era5-single-levels-monthly-
-means``, a decade per request). OISST's comes from NOAA PSL's daily OISST
-climatologies for 1971–2000 (the one its anomalies use) and 1991–2020.
-
-**Pre-industrial (1850–1900).** No reanalysis or satellite record reaches back
-that far, so each source's Δ is its own 1971–2000 → 1991–2020 Δ (above) plus
-the 1991–2020 → 1850–1900 difference from long-record gridded reconstructions
-(see PREINDUSTRIAL_ANCHOR for why 1991–2020), averaged across datasets because
-their spread is the dominant uncertainty:
+**Δ fields (the globe).** 1991–2020: ERA5 and GFS anomalies are measured against
+ERA5, so their Δ comes from ERA5 monthly means (CDS ``reanalysis-era5-single-
+levels-monthly-means``, a decade per request); OISST's comes from NOAA PSL's
+daily OISST climatologies for 1971–2000 (the one its anomalies use) and
+1991–2020. Pre-industrial: each source's 1991–2020 Δ plus the 1850–1900 →
+1991–2020 step from long-record gridded reconstructions (see
+PREINDUSTRIAL_ANCHOR for why 1991–2020), averaged across datasets because their
+spread is the dominant uncertainty:
 
 - 2 m air temperature: Berkeley Earth (air temperature over sea ice), HadCRUT5
-  analysis, and NOAAGlobalTemp v6.1 — the trio Copernicus averages for its
-  global pre-industrial offset. They blend SST over the ocean; IPCC AR6 (Cross-
-  Chapter Box 2.3) puts the long-term difference from true air temperature at
-  ≤10%.
+  analysis, and NOAAGlobalTemp — the trio Copernicus averages for its global
+  pre-industrial offset.
 - SST: ERSSTv6 and COBE-SST2, both infilled back to 1850. HadSST4 (not
   infilled) is printed as a cross-check but not averaged in.
 
-Per dataset and calendar month, a cell's 1850–1900 mean counts only if at least
-70% of those years have data there. On a common 1° grid, each dataset's gaps
-are filled from the most complete one (shifted by their mean difference) and
-the datasets are averaged; cells none of them cover are filled from their 5°
-latitude band (which keeps polar amplification, unlike a global constant),
-then the field is
-smoothed with a ~500 km Gaussian — finer structure before 1900 is statistical
-reconstruction, not observation.
+Per dataset and calendar month, a cell's period mean counts only if at least
+70% of the period's years have data there. On a common 1° grid, a cell a
+dataset observed in 1991–2020 but not 1850–1900 is taken to have been at the
+dataset's global-mean anomaly then, and the dataset's global-mean step is held
+to the one its producers publish (see fill_unobserved). The datasets are
+averaged, any cell still empty takes its 5° latitude band's mean,
+and the field is smoothed with a ~500 km Gaussian. All fields are reduced to a
+mean plus two annual harmonics across the 12 months and written on the OISST
+grid.
 
-**All fields** are reduced to a mean plus two annual harmonics across the 12
-months (Copernicus fits one harmonic to its global offsets), gap-filled from the
-nearest valid cell so every cell any source reports is covered, and written on
-the OISST grid.
+**Regional daily tables (the graphs).** For each region and series, the
+1991–2020 offset is the region's 1971–2000 daily climatology (read back from
+the cache as absolute minus anomaly) minus its 1991–2020 daily climatology
+(``baselines.daily_climatology`` of the cached absolute values; Copernicus's
+published series for the whole-globe region, whose cache starts in 2014).
+OISST's comes from NOAA's two daily climatologies. The pre-industrial table is
+the 1991–2020 table plus the region mean of the reconstructions' step.
 
 Usage:
     uv run scripts/build_baseline_deltas.py                # everything
@@ -65,7 +66,9 @@ import tempfile
 import urllib.request
 import warnings
 import zipfile
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -74,6 +77,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import baselines
+import cache_io
+import regions
 from sources.era5 import _OISST_LATS, _OISST_LONS, _resample_to_oisst_grid
 from textures import Rg16, save_lossless_webp
 
@@ -108,6 +113,56 @@ KM_PER_DEG = 111.2
 SEASONAL_HARMONICS = 2
 
 
+MonthlySeries = tuple[np.ndarray, np.ndarray, np.ndarray]
+"""(year, month, value) arrays of a monthly time series."""
+
+
+def parse_hadcrut_csv(path: Path) -> MonthlySeries:
+    """HadCRUT5 summary series: ``YYYY-MM,anomaly,lower,upper`` after a header."""
+    rows = np.genfromtxt(path, delimiter=",", skip_header=1, dtype=str)
+    return (
+        np.array([int(t[:4]) for t in rows[:, 0]]),
+        np.array([int(t[5:7]) for t in rows[:, 0]]),
+        rows[:, 1].astype(float),
+    )
+
+
+def parse_noaa_aravg(path: Path) -> MonthlySeries:
+    """NOAAGlobalTemp ``aravg.mon``: year, month, anomaly, then error terms."""
+    rows = np.loadtxt(path)
+    return rows[:, 0].astype(int), rows[:, 1].astype(int), rows[:, 2]
+
+
+def parse_berkeley_complete(path: Path) -> MonthlySeries:
+    """Berkeley Earth ``Land_and_Ocean_complete.txt``, first table only.
+
+    The file holds two versions one after the other; the first infers
+    temperature over sea ice from land air temperature, matching the gridded
+    ``Land_and_Ocean_*`` files (the second, from water temperature, matches the
+    ``Alternate`` grids).
+    """
+    rows: list[list[float]] = []
+    tables = 0
+    for line in path.read_text().splitlines():
+        if "Sea Ice Temperature Inferred from" in line:
+            tables += 1
+            if tables > 1:
+                break
+        elif tables and line.strip() and not line.startswith("%"):
+            rows.append([float(x) for x in line.split()[:3]])
+    data = np.array(rows)
+    return data[:, 0].astype(int), data[:, 1].astype(int), data[:, 2]
+
+
+@dataclass(frozen=True)
+class GlobalSeries:
+    """A dataset's own published global-mean monthly series."""
+
+    url: str  # a trailing "/" means: the newest file matching `pattern` there
+    parse: Callable[[Path], MonthlySeries]
+    pattern: str | None = None
+
+
 @dataclass(frozen=True)
 class Reconstruction:
     name: str
@@ -115,11 +170,40 @@ class Reconstruction:
     var: str
     field: str  # which Δ field it feeds: "sst" or "t2m"
     averaged: bool = True  # False = printed as a cross-check only
+    # The global series the dataset's producers publish from the same release
+    # as its grid. Where present, the dataset's global-mean step is held to
+    # this series (see fill_unobserved).
+    published: GlobalSeries | None = None
+    # For absolute temperatures, the period anomalies are measured from when
+    # filling unobserved cells; None for data that are already anomalies from
+    # the producer's own reference period.
+    reference: tuple[int, int] | None = None
 
+
+BERKELEY = "https://storage.googleapis.com/berkeley-earth-temperature/Global/"
+HADCRUT = "https://www.metoffice.gov.uk/hadobs/hadcrut5/data/HadCRUT.5.2.0.0/analysis/"
+NOAAGLOBALTEMP = (
+    "https://www.ncei.noaa.gov/data/noaa-global-surface-temperature/v6.1/access/"
+)
+
+# HadSST4's reference period, well observed by every SST reconstruction.
+SST_REFERENCE = (1961, 1990)
 
 RECONSTRUCTIONS = (
-    Reconstruction("ERSSTv6", f"{PSL}/noaa.ersst.v6/sst.mnmean.nc", "sst", "sst"),
-    Reconstruction("COBE-SST2", f"{PSL}/COBE2/sst.mon.mean.nc", "sst", "sst"),
+    Reconstruction(
+        "ERSSTv6",
+        f"{PSL}/noaa.ersst.v6/sst.mnmean.nc",
+        "sst",
+        "sst",
+        reference=SST_REFERENCE,
+    ),
+    Reconstruction(
+        "COBE-SST2",
+        f"{PSL}/COBE2/sst.mon.mean.nc",
+        "sst",
+        "sst",
+        reference=SST_REFERENCE,
+    ),
     Reconstruction(
         "HadSST4",
         "https://www.metoffice.gov.uk/hadobs/hadsst4/data/data/HadSST.4.2.0.0_median.nc",
@@ -127,39 +211,62 @@ RECONSTRUCTIONS = (
         "sst",
         averaged=False,
     ),
+    # Berkeley's native equal-area grid, not its 1° LatLong1 resampling, whose
+    # polar means fall short of the native grid's (Arctic 1991–2020 anomaly
+    # +1.36 against +1.48 °C).
     Reconstruction(
         "Berkeley Earth",
-        "https://storage.googleapis.com/berkeley-earth-temperature/Global/Gridded/"
-        "Land_and_Ocean_LatLong1.nc",
+        BERKELEY + "Gridded/Land_and_Ocean_EqualArea.nc",
         "temperature",
         "t2m",
+        published=GlobalSeries(
+            BERKELEY + "Land_and_Ocean_complete.txt", parse_berkeley_complete
+        ),
     ),
     Reconstruction(
         "HadCRUT5",
-        "https://www.metoffice.gov.uk/hadobs/hadcrut5/data/HadCRUT.5.2.0.0/analysis/"
-        "HadCRUT.5.2.0.0.analysis.anomalies.ensemble_mean.nc",
+        HADCRUT + "HadCRUT.5.2.0.0.analysis.anomalies.ensemble_mean.nc",
         "tas_mean",
         "t2m",
+        published=GlobalSeries(
+            HADCRUT + "diagnostics/"
+            "HadCRUT.5.2.0.0.analysis.summary_series.global.monthly.csv",
+            parse_hadcrut_csv,
+        ),
     ),
     Reconstruction(
         "NOAAGlobalTemp",
-        "https://www.ncei.noaa.gov/data/noaa-global-surface-temperature/v6.1/"
-        "access/gridded/",
+        NOAAGLOBALTEMP + "gridded/",
         "anom",
         "t2m",
+        published=GlobalSeries(
+            NOAAGLOBALTEMP + "timeseries/",
+            parse_noaa_aravg,
+            r"aravg\.mon\.land_ocean\.90S\.90N\.v[\d.]+\.\d{6}\.asc",
+        ),
     ),
+)
+
+# Copernicus's daily whole-globe ERA5 2 m temperature (Climate Pulse). Our
+# whole-globe region's cache starts in 2014, so its 1991–2020 climatology is
+# built from this series, which is ERA5's global mean computed as ours is: over
+# 2014 onward the two agree to 0.001 °C day by day.
+C3S_GLOBAL_T2M_URL = (
+    "https://sites.ecmwf.int/data/climatepulse/data/series/"
+    "era5_daily_series_2t_global.csv"
 )
 
 
 # ---------------------------------------------------------------- downloads
 
 
-def download(url: str) -> Path:
-    """Fetch ``url`` into RAW_DIR once; a directory URL picks its newest .nc."""
+def download(url: str, pattern: str = r"[^\"/]+\.nc") -> Path:
+    """Fetch ``url`` into RAW_DIR once; a directory URL picks the newest file
+    in its listing whose name matches ``pattern``."""
     if url.endswith("/"):
         with urllib.request.urlopen(url, timeout=60) as resp:
             listing = resp.read().decode()
-        url += max(re.findall(r'href="([^"/]+\.nc)"', listing))
+        url += max(re.findall(f'href="({pattern})"', listing))
     out = RAW_DIR / url.rsplit("/", 1)[1]
     if not out.exists():
         RAW_DIR.mkdir(parents=True, exist_ok=True)
@@ -244,7 +351,9 @@ def to_grid(
 ) -> np.ndarray:
     """Bilinearly regrid (…, lat, lon) data, wrapping in longitude.
 
-    ``lats`` must ascend and ``lons`` ascend within [0, 360).
+    ``lats`` must ascend and ``lons`` ascend within [0, 360). Beyond the
+    outermost source rows, each column's edge value carries on to the pole, so
+    a coarse grid (5° centres stop at ±87.5°) leaves no empty polar cap.
     """
     import xarray as xr
 
@@ -252,7 +361,7 @@ def to_grid(
     da = xr.DataArray(
         field, dims=(*lead, "lat", "lon"), coords={"lat": lats, "lon": lons}
     )
-    padded = xr.concat(
+    da = xr.concat(
         [
             da.isel(lon=[-1]).assign_coords(lon=lons[-1:] - 360),
             da,
@@ -260,7 +369,42 @@ def to_grid(
         ],
         dim="lon",
     )
-    return padded.interp(lat=new_lats, lon=new_lons).values.astype(np.float32)
+    da = xr.concat(
+        [
+            da.isel(lat=[0]).assign_coords(lat=[-90.0]),
+            da,
+            da.isel(lat=[-1]).assign_coords(lat=[90.0]),
+        ],
+        dim="lat",
+    )
+    return da.interp(lat=new_lats, lon=new_lons).values.astype(np.float32)
+
+
+def nearest_to_grid(
+    field: np.ndarray,
+    point_lats: np.ndarray,
+    point_lons: np.ndarray,
+    new_lats: np.ndarray,
+    new_lons: np.ndarray,
+) -> np.ndarray:
+    """Map (…, point) data at cell centres onto a lat/lon grid, each new cell
+    taking the value of the source cell whose centre is nearest to its own.
+
+    Onto a finer grid this is the source cell the new one lies in, so a
+    dataset keeps exactly its own coverage and area means: no interpolation
+    weight reaches across a missing neighbour and drops real data.
+    """
+    from scipy.spatial import KDTree
+
+    def unit(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+        phi, lam = np.radians(lat), np.radians(lon)
+        return np.stack(
+            [np.cos(phi) * np.cos(lam), np.cos(phi) * np.sin(lam), np.sin(phi)], axis=-1
+        )
+
+    lon_2d, lat_2d = np.meshgrid(new_lons, new_lats)
+    _, nearest = KDTree(unit(point_lats, point_lons)).query(unit(lat_2d, lon_2d))
+    return field[..., nearest].astype(np.float32)
 
 
 def write_delta(baseline_id: str, field: str, delta: np.ndarray) -> None:
@@ -360,8 +504,10 @@ def build_era5_1991_2020() -> None:
         write_delta("1991-2020", variable, delta)
 
 
-def build_oisst_1991_2020() -> None:
-    """Monthly means of NOAA's daily OISST climatology difference."""
+@contextmanager
+def oisst_climatologies() -> Generator[tuple[xr.DataArray, xr.DataArray]]:
+    """NOAA's daily OISST SST climatologies for 1971–2000 and 1991–2020, on the
+    OISST grid with latitude ascending."""
     import xarray as xr
 
     ref, target = (
@@ -376,8 +522,19 @@ def build_oisst_1991_2020() -> None:
         xr.open_dataset(target, decode_times=False) as b,
     ):
         n_days = a.sizes["time"]
-        if b.sizes["time"] != n_days or a["sst"].shape[1:] != (720, 1440):
-            raise RuntimeError(f"Unexpected OISST climatology shapes: {a}, {b}")
+        if (
+            b.sizes["time"] != n_days
+            or n_days not in (365, 366)
+            or a["sst"].shape[1:] != (720, 1440)
+        ):
+            raise RuntimeError(f"Unexpected OISST climatologies: {a}, {b}")
+        yield a["sst"].sortby("lat"), b["sst"].sortby("lat")
+
+
+def build_oisst_1991_2020() -> None:
+    """Monthly means of NOAA's daily OISST climatology difference."""
+    with oisst_climatologies() as (ref, target):
+        n_days = ref.sizes["time"]
         # Climatology files carry a nominal year; recover months by position.
         year = 2000 if n_days == 366 else 2001
         months = np.array(
@@ -389,16 +546,13 @@ def build_oisst_1991_2020() -> None:
         delta = np.stack(
             [
                 np.mean(
-                    a["sst"].isel(time=np.flatnonzero(months == m)).values
-                    - b["sst"].isel(time=np.flatnonzero(months == m)).values,
+                    ref.isel(time=np.flatnonzero(months == m)).values
+                    - target.isel(time=np.flatnonzero(months == m)).values,
                     axis=0,
                 )
                 for m in range(1, 13)
             ]
         )
-        lats = a["lat"].values
-    if lats[0] > lats[-1]:
-        delta = delta[:, ::-1]
     write_delta("1991-2020", "oisst", delta)
 
 
@@ -411,14 +565,16 @@ def build_1991_2020() -> None:
 
 
 def open_monthly(path: Path, var: str) -> tuple[xr.DataArray, np.ndarray, np.ndarray]:
-    """A reconstruction as (time, lat↑, lon 0–360↑), plus each step's year, month."""
+    """A reconstruction plus each time step's year and month.
+
+    Lat/lon grids come back as (time, lat↑, lon 0–360↑). Berkeley Earth's
+    equal-area grid comes back as (time, map_points), with each point's
+    ``latitude`` and ``longitude`` as coordinates.
+    """
     import xarray as xr
 
     ds = xr.open_dataset(path, decode_times=False)
     da = ds[var].squeeze(drop=True)
-    da = da.rename(
-        {k: v for k, v in (("lat", "latitude"), ("lon", "longitude")) if k in da.dims}
-    )
     t = ds["time"]
     if str(t.attrs.get("units", "")).startswith("year"):
         # Berkeley Earth: decimal years at mid-month (1850.0417 = Jan 1850).
@@ -427,10 +583,62 @@ def open_monthly(path: Path, var: str) -> tuple[xr.DataArray, np.ndarray, np.nda
     else:
         dates = xr.decode_cf(ds[["time"]])["time"].dt
         years, months = dates.year.values, dates.month.values
+    if "map_points" in da.dims:
+        return (
+            da.assign_coords(latitude=ds["latitude"], longitude=ds["longitude"] % 360),
+            years,
+            months,
+        )
+    da = da.rename(
+        {k: v for k, v in (("lat", "latitude"), ("lon", "longitude")) if k in da.dims}
+    )
     da = da.assign_coords(longitude=da["longitude"] % 360).sortby(
         ["latitude", "longitude"]
     )
     return da, years, months
+
+
+def native_global_mean(field: np.ndarray, da: xr.DataArray) -> float:
+    """Area-weighted mean over cells with data, on the dataset's own grid."""
+    if "map_points" in da.dims:  # equal-area cells: a plain mean
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            annual = np.nanmean(field, axis=0)
+        return float(np.nanmean(annual))
+    return global_mean(field, da["latitude"].values)
+
+
+def regrid_native(
+    field: np.ndarray, da: xr.DataArray, lats: np.ndarray, lons: np.ndarray
+) -> np.ndarray:
+    """A field on the dataset's own grid, moved to the common 1° grid (which is
+    finer than every reconstruction's) by nearest cell."""
+    if "map_points" in da.dims:
+        point_lats, point_lons = da["latitude"].values, da["longitude"].values
+    else:
+        lon_2d, lat_2d = np.meshgrid(da["longitude"].values, da["latitude"].values)
+        point_lats, point_lons = lat_2d.ravel(), lon_2d.ravel()
+        field = field.reshape(*field.shape[:-2], -1)
+    return nearest_to_grid(field, point_lats, point_lons, lats, lons)
+
+
+def published_monthly_step(
+    series: GlobalSeries, period: tuple[int, int], anchor: tuple[int, int]
+) -> np.ndarray:
+    """A published global series' mean over ``anchor`` minus over ``period``,
+    per calendar month."""
+    path = (
+        download(series.url, series.pattern) if series.pattern else download(series.url)
+    )
+    years, months, values = series.parse(path)
+
+    def mean(p: tuple[int, int], m: int) -> float:
+        sel = (years >= p[0]) & (years <= p[1]) & (months == m) & np.isfinite(values)
+        if sel.sum() != p[1] - p[0] + 1:
+            raise RuntimeError(f"{path.name}: {sel.sum()} values for month {m} of {p}")
+        return float(values[sel].mean())
+
+    return np.array([mean(anchor, m) - mean(period, m) for m in range(1, 13)])
 
 
 def period_monthly_mean(
@@ -499,25 +707,72 @@ def smooth_spatial(
     return out
 
 
-def infill_from_most_complete(deltas: list[np.ndarray], lats: np.ndarray) -> np.ndarray:
-    """Stack the datasets, filling each one's gaps from the most complete one.
+def fill_unobserved(
+    deltas: list[np.ndarray],
+    anomalies: list[np.ndarray],
+    published: list[np.ndarray | None],
+    names: list[str],
+    lats: np.ndarray,
+) -> np.ndarray:
+    """Stack the datasets, giving each a step where it has 1991–2020 data but
+    no 1850–1900 data.
 
-    Shifting the fill by the gappy dataset's mean difference from the complete
-    one (per month, over cells both cover) keeps each dataset's overall level,
-    so the average neither jumps where a dataset's coverage ends nor leans
-    toward whichever dataset happens to cover the poorly observed regions.
+    Such a cell is taken to have been at the dataset's global-mean anomaly in
+    1850–1900, which is how the producers' own global series treat it: HadCRUT5
+    averages the cells it observes, and Berkeley Earth's kriging relaxes to the
+    global mean away from observations. Its step is then its 1991–2020 anomaly
+    minus the dataset's 1991–2020 global mean, plus the global step: the
+    published one where the dataset has a published series, else the mean
+    over the cells it observes. The pattern comes from the dataset's own data,
+    never another dataset's.
+
+    A published series may still differ from the filled grid (Berkeley Earth's
+    by 0.04 °C). That remainder is spread evenly over the filled cells, so the
+    dataset's global-mean step equals its producers' estimate.
     """
     stack = np.stack(deltas)
-    coverage = np.isfinite(stack).sum(axis=(1, 2, 3))
-    complete = stack[int(np.argmax(coverage))]
-    weights = np.broadcast_to(np.cos(np.radians(lats))[:, None], complete.shape[1:])
-    for member in stack:
-        for month, full in zip(member, complete, strict=True):
-            both = np.isfinite(month) & np.isfinite(full)
-            if both.any() and not both.all():
-                bias = np.average((month - full)[both], weights=weights[both])
-                gaps = ~np.isfinite(month)
-                month[gaps] = full[gaps] + bias
+    weights = np.broadcast_to(np.cos(np.radians(lats))[:, None], stack.shape[2:])
+    for name, member, anomaly, target in zip(
+        names, stack, anomalies, published, strict=True
+    ):
+        shifts, empty = [], []
+        for m, (month, modern) in enumerate(zip(member, anomaly, strict=True)):
+            observed = np.isfinite(month)
+            gaps = ~observed & np.isfinite(modern)
+            # Where the step is global, so is the 1991–2020 mean it's taken from.
+            basis = np.isfinite(modern) if target is not None else observed
+            global_anomaly = np.average(modern[basis], weights=weights[basis])
+            global_step = (
+                target[m]
+                if target is not None
+                else np.average(month[observed], weights=weights[observed])
+            )
+            month[gaps] = modern[gaps] - global_anomaly + global_step
+            filled = np.isfinite(month)
+            shift = 0.0
+            if target is not None:
+                level = np.average(month[filled], weights=weights[filled])
+                if gaps.any():
+                    shift = (
+                        (target[m] - level)
+                        * weights[filled].sum()
+                        / weights[gaps].sum()
+                    )
+                elif abs(target[m] - level) > 0.02:
+                    raise RuntimeError(
+                        f"{name} month {m + 1}: grid step {level:+.3f} but published "
+                        f"{target[m]:+.3f}, and no empty cells to reconcile them in"
+                    )
+            month[gaps] += shift
+            shifts.append(shift)
+            empty.append(weights[gaps].sum() / weights[filled].sum())
+        complete = np.isfinite(member).all(axis=0)
+        level = np.average(member[:, complete].mean(axis=0), weights=weights[complete])
+        pinned = f", published {target.mean():+.3f}" if target is not None else ""
+        print(
+            f"    {name:15} {np.mean(empty):5.1%} of area filled, then shifted "
+            f"{np.mean(shifts):+.3f} °C on average; global step {level:+.3f}{pinned}"
+        )
     return stack
 
 
@@ -539,25 +794,34 @@ def build_preindustrial() -> None:
 
     for field, targets in PREINDUSTRIAL_FIELDS.items():
         print(f"── {field}: {PREINDUSTRIAL_ANCHOR} minus {period[0]}–{period[1]}")
-        deltas, domain = [], np.zeros((lats.size, lons.size), dtype=bool)
+        deltas, anomalies, published, names = [], [], [], []
+        domain = np.zeros((lats.size, lons.size), dtype=bool)
         for rec in (r for r in RECONSTRUCTIONS if r.field == field):
             da, years, months = open_monthly(download(rec.url), rec.var)
             ref = period_monthly_mean(da, years, months, anchor)
             delta = ref - period_monthly_mean(da, years, months, period)
-            native_lats = da["latitude"].values
             covered = np.isfinite(delta).all(axis=0).mean()
             role = "" if rec.averaged else "  (cross-check only)"
             print(
-                f"  {rec.name:15} global {global_mean(delta, native_lats):+.3f} °C, "
-                f"{covered:.0%} of cells covered{role}"
+                f"  {rec.name:15} global {native_global_mean(delta, da):+.3f} °C over "
+                f"cells with data, {covered:.0%} of cells covered{role}"
             )
             if not rec.averaged:
                 continue
-            grid = (native_lats, da["longitude"].values, lats, lons)
-            deltas.append(to_grid(delta, *grid))
-            domain |= np.isfinite(to_grid(ref, *grid)).any(axis=0)
+            deltas.append(regrid_native(delta, da, lats, lons))
+            anomaly = ref
+            if rec.reference:
+                anomaly = ref - period_monthly_mean(da, years, months, rec.reference)
+            anomalies.append(regrid_native(anomaly, da, lats, lons))
+            domain |= np.isfinite(anomalies[-1]).any(axis=0)
+            names.append(rec.name)
+            published.append(
+                published_monthly_step(rec.published, period, anchor)
+                if rec.published
+                else None
+            )
 
-        stack = infill_from_most_complete(deltas, lats)
+        stack = fill_unobserved(deltas, anomalies, published, names, lats)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # cells no dataset has
             combined = np.nanmean(stack, axis=0)
@@ -589,28 +853,179 @@ def ensure_oisst_mask() -> None:
     print(f"✓ {path}")
 
 
-def write_offsets() -> None:
-    """Average every available Δ field over each source's regions."""
+CacheSeries = dict[datetime.date, float]
+
+
+def cache_series(cache: dict[str, float]) -> dict[str, CacheSeries]:
+    """The cache regrouped as ``{"source-dataset-region": {date: value}}``."""
+    out: dict[str, CacheSeries] = {}
+    for key, value in cache.items():
+        out.setdefault(key[11:], {})[datetime.date.fromisoformat(key[:10])] = value
+    return out
+
+
+def cached_climatology(absolute: CacheSeries, anomaly: CacheSeries) -> np.ndarray:
+    """The 1971–2000 daily climatology a cached anomaly series was computed
+    against: absolute minus anomaly, which is the same on a given day every year."""
+    by_day: dict[int, list[float]] = {}
+    for date, value in absolute.items():
+        if date in anomaly:
+            by_day.setdefault(baselines.day_of_year(date), []).append(
+                value - anomaly[date]
+            )
+    if len(by_day) != baselines.DAYS:
+        raise RuntimeError(f"only {len(by_day)} days of the year in the cache")
+    spread = max(np.ptp(v) for v in by_day.values())
+    if spread > 1e-3:
+        raise RuntimeError(f"absolute − anomaly varies by {spread:.4f} between years")
+    return np.array([np.mean(by_day[d]) for d in range(baselines.DAYS)])
+
+
+def c3s_global_t2m() -> CacheSeries:
+    """Copernicus's daily whole-globe ERA5 2 m temperature (°C)."""
+    rows = [
+        line.split(",")
+        for line in download(C3S_GLOBAL_T2M_URL).read_text().splitlines()
+        if line[:1].isdigit()
+    ]
+    return {datetime.date.fromisoformat(r[0]): float(r[1]) for r in rows}
+
+
+def era5_daily_offsets(
+    series: dict[str, CacheSeries], variable: str, years: tuple[int, int]
+) -> dict[str, np.ndarray]:
+    """Each region's 1971–2000 minus ``years`` daily climatology, from the cache.
+
+    A day the cache lacks is taken from Copernicus's global series when there
+    is one for the region (the whole globe, whose cache starts in 2014), after
+    checking the two agree where both have data.
+    """
+    out = {}
+    for rid in regions.region_ids_for(variable):
+        absolute = series[f"era5-{variable}-{rid}"]
+        reference = cached_climatology(absolute, series[f"era5-{variable}_anom-{rid}"])
+        if rid == "world" and variable == "t2m":
+            external = c3s_global_t2m()
+            both = [d for d in absolute if d in external]
+            diff = np.array([absolute[d] - external[d] for d in both])
+            if len(both) < 1000 or abs(diff.mean()) > 0.002 or diff.std() > 0.005:
+                raise RuntimeError(
+                    f"cache and Copernicus whole-globe t2m disagree: mean "
+                    f"{diff.mean():+.4f}, s.d. {diff.std():.4f} over {len(both)} days"
+                )
+            print(
+                f"  era5.t2m world: Copernicus series fills days before "
+                f"{min(absolute)}; it matches the cache to {diff.mean():+.4f} °C "
+                f"(s.d. {diff.std():.4f}) over {len(both)} days"
+            )
+            absolute = {**external, **absolute}
+        out[rid] = reference - baselines.daily_climatology(absolute, years)
+    return out
+
+
+def check_gfs_climatology(series: dict[str, CacheSeries]) -> None:
+    """GFS's daily-mean anomaly must be against ERA5's 1971–2000 climatology,
+    since GFS reuses ERA5's tables."""
+    for rid in regions.region_ids_for("t2m"):
+        if f"gfs-t2m_mean-{rid}" not in series:
+            continue
+        gfs = cached_climatology(
+            series[f"gfs-t2m_mean-{rid}"], series[f"gfs-t2m_mean_anom-{rid}"]
+        )
+        era5 = cached_climatology(
+            series[f"era5-t2m-{rid}"], series[f"era5-t2m_anom-{rid}"]
+        )
+        if np.abs(gfs - era5).max() > 1e-3:
+            raise RuntimeError(f"GFS {rid}: climatology differs from ERA5's")
+
+
+def oisst_daily_offsets(
+    cells: dict[str, np.ndarray], lat_2d: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Each region's mean of NOAA's daily OISST climatology difference,
+    1971–2000 minus 1991–2020."""
+    weights = np.cos(np.radians(lat_2d))
+    with oisst_climatologies() as (ref, target):
+        n_days = ref.sizes["time"]
+        days = np.empty((n_days, len(cells)))
+        for d in range(n_days):
+            delta = ref.isel(time=d).values - target.isel(time=d).values
+            for j, c in enumerate(cells.values()):
+                ok = c & np.isfinite(delta)
+                days[d, j] = np.average(delta[ok], weights=weights[ok])
+    if n_days == 365:
+        f = baselines.FEB_29
+        days = np.insert(days, f, (days[f - 1] + days[f]) / 2, axis=0)
+    return {rid: days[:, j] for j, rid in enumerate(cells)}
+
+
+def compact_lists(text: str) -> str:
+    """Put each JSON list of numbers on one line."""
+    return re.sub(
+        r"\[([^\[\]{}]*)\]",
+        lambda m: "[" + ", ".join(x.strip() for x in m.group(1).split(",")) + "]",
+        text,
+    )
+
+
+def write_offsets(cache_path: Path) -> None:
+    """Write every anomaly series' daily offset table for each baseline.
+
+    1991–2020 tables come from the regions' daily climatologies (see
+    era5_daily_offsets, oisst_daily_offsets). Pre-industrial adds the region
+    mean of the reconstructions' step, which is the pre-industrial Δ field
+    minus the 1991–2020 one.
+    """
     ensure_oisst_mask()
     lon_2d, lat_2d = np.meshgrid(_OISST_LONS, _OISST_LATS)
+    anchor = baselines.BASELINES[PREINDUSTRIAL_ANCHOR].years
+    series = cache_series(cache_io.load_cache(cache_path))
+    check_gfs_climatology(series)
+    era5 = {v: era5_daily_offsets(series, v, anchor) for v in ("t2m", "sst")}
+
     table: baselines.OffsetTable = {}
-    for baseline_id in baselines.BASELINES:
-        for (source, dataset), variable in baselines.ANOMALY_VARIABLE.items():
-            field = baselines.delta_field(baseline_id, source, dataset)
-            if not baselines.delta_path(baseline_id, field).exists():
-                continue
-            delta = baselines.load_delta(baseline_id, field)
-            valid = baselines.load_valid_mask(source, variable)
-            table.setdefault(baseline_id, {}).setdefault(source, {})[dataset] = (
-                baselines.regional_offsets(delta, variable, valid, lat_2d, lon_2d)
+    for (source, dataset), variable in baselines.ANOMALY_VARIABLE.items():
+        cells = baselines.region_cells(
+            variable, baselines.load_valid_mask(source, variable), lat_2d, lon_2d
+        )
+        # GFS is measured against ERA5's climatologies, so it shares ERA5's tables.
+        to_anchor = (
+            oisst_daily_offsets(cells, lat_2d) if source == "oisst" else era5[variable]
+        )
+        seasonal = {
+            b: baselines.regional_seasonal(
+                baselines.load_delta(b, baselines.delta_field(b, source, dataset)),
+                cells,
+                lat_2d,
             )
-    baselines.OFFSETS_PATH.write_text(json.dumps(table, indent=1) + "\n")
+            for b in baselines.BASELINES
+        }
+        tables = {
+            PREINDUSTRIAL_ANCHOR: to_anchor,
+            "preindustrial": {
+                rid: to_anchor[rid]
+                + baselines.seasonal_daily(
+                    seasonal["preindustrial"][rid] - seasonal[PREINDUSTRIAL_ANCHOR][rid]
+                )
+                for rid in cells
+            },
+        }
+        for baseline_id, by_region in tables.items():
+            table.setdefault(baseline_id, {}).setdefault(source, {})[dataset] = {
+                rid: [round(float(v), 4) for v in days]
+                for rid, days in by_region.items()
+            }
+    baselines.OFFSETS_PATH.write_text(compact_lists(json.dumps(table, indent=1)) + "\n")
     print(f"✓ {baselines.OFFSETS_PATH}")
     for baseline_id, by_source in table.items():
         for source, by_dataset in by_source.items():
             for dataset, by_region in by_dataset.items():
-                annual = by_region["global"][0]
-                print(f"  {baseline_id:>14} {source}.{dataset}: global {annual:+.3f}")
+                means = ", ".join(
+                    f"{rid} {np.mean(by_region[rid]):+.3f}"
+                    for rid in ("global", "world")
+                    if rid in by_region
+                )
+                print(f"  {baseline_id:>14} {source}.{dataset}: annual mean {means}")
 
 
 # The globe's copy of each Δ field: its five seasonal coefficients at full
@@ -675,6 +1090,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip building Δ fields; just recompute offsets.json and atlases",
     )
     parser.add_argument(
+        "--cache-file",
+        type=Path,
+        default=Path("data-cache.json.gz"),
+        help="Cache whose 1991–2020 regional values build the daily tables",
+    )
+    parser.add_argument(
         "--publish-dir",
         type=Path,
         default=Path("./maps"),
@@ -686,7 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
         for baseline_id in args.baseline or sorted(BUILDERS):
             BUILDERS[baseline_id]()
         shutil.rmtree(args.publish_dir / "baselines", ignore_errors=True)
-    write_offsets()
+    write_offsets(args.cache_file)
     write_atlases(args.publish_dir)
     return 0
 

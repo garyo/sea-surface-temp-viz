@@ -18,6 +18,7 @@ smaller than array-of-objects, ECharts consumes natively):
           "datasets": {
             "sst":  { "dates": ["1982-01-01", ...], "values": [26.81, ...] },
             "anom": { "dates": [...],               "values": [...],
+                      "baseline_daily_offsets": { "1991-2020": [366 floats], ... },
                       "baseline_offsets": { "1991-2020": [5 floats], ... } }
           },
           "preliminary_from": "2026-08-01"
@@ -32,10 +33,13 @@ weeks before revising them). Every date at or after it is subject to revision;
 the frontend draws that tail as a dotted line. It is derived from the
 ``{date}-{source}-preliminary-flag`` cache keys written by pipeline.py.
 
-``baseline_offsets`` rides on anomaly datasets only: for each alternative
-baseline, the seasonal coefficients [a0, a1, b1, a2, b2] (°C) of the region's
-mean Δ, to be added to the 1971–2000 values. It comes from the committed
-``baselines/offsets.json``; see ``baselines.py`` for the formula.
+``baseline_daily_offsets`` rides on anomaly datasets only: for each
+alternative baseline, the offset (°C) to add to the 1971–2000 values on each
+leap-aligned day of year (index 0 = 1 January, 59 = 29 February). It comes from
+the committed ``baselines/offsets.json``; see ``baselines.py`` and
+doc/baselines.md. ``baseline_offsets`` is the same table's least-squares fit
+to [a0, a1, b1, a2, b2] (see ``baselines.seasonal_basis``), kept for site
+versions deployed before the daily tables; drop it once none remain.
 """
 
 from __future__ import annotations
@@ -147,9 +151,12 @@ def build_payload(
                 "dates": [d for d, _ in entries],
                 "values": [v for _, v in entries],
             }
-            ds_offsets = baselines.offsets_for(offsets, source_id, ds_name, region_id)
-            if ds_offsets:
-                ds_out[ds_name]["baseline_offsets"] = ds_offsets
+            daily = baselines.offsets_for(offsets, source_id, ds_name, region_id)
+            if daily:
+                ds_out[ds_name]["baseline_daily_offsets"] = daily
+                ds_out[ds_name]["baseline_offsets"] = {
+                    b: baselines.daily_seasonal_fit(t) for b, t in daily.items()
+                }
         sources_out[source_id] = {"datasets": ds_out}
         first_prelim = preliminary_from(datasets, prelim.get(source_id, set()))
         if first_prelim:
