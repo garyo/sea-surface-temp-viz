@@ -1,0 +1,27 @@
+# Fails when .github/workflows/actions.lock is out of sync with the workflows,
+# or a locked pin no longer verifies upstream (the weekly run catches tags that
+# were re-pointed after we locked them). Update the lockfile with
+# `gh actions-lock` after changing any `uses:`.
+
+name: verify-lockfile
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1
