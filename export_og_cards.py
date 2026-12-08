@@ -4,9 +4,14 @@
 
 For every (source, dataset, region) series in the exported time-series JSONs,
 writes a 1200×630 JPEG to ``{out_dir}/{source}-{dataset}-{region}.jpg``: a globe
-centered on the region showing the latest texture, the latest value with its
-rank among the same calendar day in past years, and the year-overlay chart from
-the site's Trends tab.
+centered on the region showing the latest data texture, the latest value with
+its rank among the same calendar day in past years (or a note that it set a new
+all-time high or low), and the year-overlay chart from the site's Trends tab.
+
+Anomalies are published against 1971–2000. Each anomaly series also gets one
+card per alternative baseline, ``{source}-{dataset}-{region}-{baseline}.jpg``,
+re-baselined the way the site does it: the region's daily offset table for the
+value and chart, and the per-pixel seasonal offset atlas for the globe.
 
 Also writes ``{out_dir}/manifest.json``, which globe-viz's Pages Function reads
 to pick the card (and its title/description text) for each shared URL:
@@ -23,8 +28,9 @@ to pick the card (and its title/description text) for each shared URL:
       }
     }
 
-Card keys use the same source/dataset/region ids as the site's ``src``/``ds``/
-``region`` URL params, so the function can build a key straight from the URL.
+Card keys use the same source/dataset/region/baseline ids as the site's
+``src``/``ds``/``region``/``base`` URL params, so the function can build a key
+straight from the URL.
 """
 
 from __future__ import annotations
@@ -35,8 +41,9 @@ import io
 import json
 import sys
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from functools import cache
 from pathlib import Path
 
 import matplotlib
@@ -50,8 +57,10 @@ from matplotlib.colors import to_rgb
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 from PIL import Image
 
+import baselines
 import regions
 from sources import SOURCES
+from textures import DATA_ENCODING, Rg16, colormap_for
 
 BUCKET_URL = "https://climate-change-assets.s3.amazonaws.com/sea-surface-temp/"
 
@@ -116,7 +125,14 @@ DATASET_LABELS = {
     "t2m_max_anom": "Daily max air temp anomaly",
     "t2m_min_anom": "Daily min air temp anomaly",
 }
-ANOMALY_BASELINE = "1971–2000"
+# Mirrors BASELINES in globe-viz/src/stores/appState.ts. Every published
+# anomaly is relative to the first; the others come from baselines.BASELINES.
+REFERENCE_BASELINE = "1971-2000"
+BASELINE_LABELS = {
+    REFERENCE_BASELINE: "1971–2000",
+    "1991-2020": "1991–2020",
+    "preindustrial": "pre-industrial",
+}
 
 
 @dataclass
@@ -126,6 +142,27 @@ class Series:
     dates: list[str]
     values: list[float]
     preliminary_from: str | None
+    # baseline → 366 offsets (°C) by leap-aligned day of year; anomalies only.
+    daily_offsets: dict[str, list[float]] = field(default_factory=dict)
+    baseline: str = REFERENCE_BASELINE
+
+    @property
+    def preliminary(self) -> bool:
+        return bool(self.preliminary_from) and self.dates[-1] >= self.preliminary_from
+
+
+def rebased(series: Series, baseline: str) -> Series | None:
+    """The series against another baseline, or None if it has no offsets for it."""
+    if baseline == REFERENCE_BASELINE:
+        return series
+    offsets = series.daily_offsets.get(baseline)
+    if offsets is None:
+        return None
+    values = [
+        v + offsets[leap_doy(date.fromisoformat(d))]
+        for d, v in zip(series.dates, series.values, strict=True)
+    ]
+    return replace(series, values=values, baseline=baseline)
 
 
 # ---------------------------------------------------------------------------
@@ -184,21 +221,70 @@ def render_globe(
     return img.reshape(GLOBE_SIZE, s, GLOBE_SIZE, s, 3).mean(axis=(1, 3))
 
 
-def load_texture(
+def fetch_image(name: str, maps_dir: Path) -> Image.Image | None:
+    """A published file: this run's copy under ./maps first, then S3."""
+    local = maps_dir / name
+    if local.exists():
+        return Image.open(local)
+    resp = requests.get(BUCKET_URL + name, timeout=30)
+    return Image.open(io.BytesIO(resp.content)) if resp.ok else None
+
+
+def load_field(
     source_id: str, dataset_id: str, latest: date, maps_dir: Path
-) -> np.ndarray | None:
-    """Most recent texture on or before `latest`: local ./maps first, then S3."""
+) -> tuple[np.ma.MaskedArray, date] | None:
+    """Most recent data texture on or before `latest`, decoded north up (°C)."""
     source = SOURCES[source_id]()
     for back in range(TEXTURE_LOOKBACK_DAYS):
-        day = (latest - timedelta(days=back)).isoformat()
-        name = source.equirect_filenames(dataset_id, day)[0]
-        local = maps_dir / name
-        if local.exists():
-            return np.asarray(Image.open(local))
-        resp = requests.get(BUCKET_URL + name, timeout=30)
-        if resp.ok:
-            return np.asarray(Image.open(io.BytesIO(resp.content)))
+        day = latest - timedelta(days=back)
+        name = source.data_texture_filename(dataset_id, day.isoformat())
+        image = fetch_image(name, maps_dir)
+        if image is not None:
+            return DATA_ENCODING.decode(image)[::-1], day
     return None
+
+
+@cache
+def baseline_manifest(maps_dir: Path) -> dict:
+    """The baseline atlases' manifest: this run's copy first, then S3."""
+    local = maps_dir / "baselines" / "manifest.json"
+    if local.exists():
+        return json.loads(local.read_text())
+    resp = requests.get(BUCKET_URL + "baselines/manifest.json", timeout=30)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def baseline_shift(
+    source_id: str, dataset_id: str, baseline: str, day: date, maps_dir: Path
+) -> np.ndarray | None:
+    """Per-pixel offset (north up, °C) moving `day`'s anomaly to `baseline`.
+
+    Evaluates the same five seasonal coefficients as the site's globe shader,
+    from the atlas the pipeline publishes under ``baselines/``.
+    """
+    manifest = baseline_manifest(maps_dir)
+    name = manifest["fields"].get(baseline, {}).get(source_id, {}).get(dataset_id)
+    if name is None:
+        return None
+    image = fetch_image(f"baselines/{name}", maps_dir)
+    if image is None:
+        return None
+    terms = len(manifest["terms"])
+    h, w = manifest["tile_height"], manifest["tile_width"]
+    # Decoding flips the whole atlas south-up, which also reverses the tiles.
+    tiles = Rg16(**manifest["encoding"]).decode(image).filled(0)
+    coefficients = tiles.reshape(terms, h, w)[::-1]
+    tau = np.array([(leap_doy(day) + 0.5) / baselines.DAYS])
+    return np.tensordot(baselines.seasonal_basis(tau)[0], coefficients, axes=1)[::-1]
+
+
+def colorize(values: np.ma.MaskedArray, source_id: str, dataset_id: str) -> np.ndarray:
+    """RGBA texture through the dataset's colormap; no-data cells transparent."""
+    cmap, vmin, vmax = colormap_for(SOURCES[source_id]().datasets[dataset_id])
+    rgba = cmap((values.filled(vmin) - vmin) / (vmax - vmin), bytes=True)
+    rgba[..., 3] = np.where(np.ma.getmaskarray(values), 0, 255)
+    return rgba
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +401,18 @@ def rank_phrase(series: Series) -> str:
     return f"{phrase[0].upper()}{phrase[1:]} {d:%b} {d.day} in {len(same_day)} years on record"
 
 
+def headline(series: Series) -> tuple[str, str]:
+    """The line under the value, and its color: a new all-time high or low if
+    the latest reading set one, else its rank among the same calendar day."""
+    *past, value = series.values
+    years = len({d[:4] for d in series.dates})
+    if past and value > max(past):
+        return f"New all-time high in {years} years of data", WARM
+    if past and value < min(past):
+        return f"New all-time low in {years} years of data", COOL
+    return rank_phrase(series), TEXT
+
+
 def format_value(v: float, anomaly: bool) -> str:
     return f"{v:+.2f} °C" if anomaly else f"{v:.2f} °C"
 
@@ -324,9 +422,13 @@ def format_value(v: float, anomaly: bool) -> str:
 # ---------------------------------------------------------------------------
 
 
-def fig_text(fig, x: float, y: float, s: str, **kw) -> None:
-    """Place text at pixel (x, y) from the card's top-left corner."""
-    fig.text(x / CARD_W, 1 - y / CARD_H, s, **kw)
+def fig_text(fig, x: float, y: float, s: str, max_width: float = 0, **kw) -> None:
+    """Place text at pixel (x, y) from the card's top-left corner, shrinking
+    its font to fit within `max_width` pixels if given."""
+    text = fig.text(x / CARD_W, 1 - y / CARD_H, s, **kw)
+    width = text.get_window_extent(fig.canvas.get_renderer()).width
+    if max_width and width > max_width:
+        text.set_fontsize(text.get_fontsize() * max_width / width)
 
 
 def fig_axes(fig, x: float, y: float, w: float, h: float) -> plt.Axes:
@@ -344,12 +446,14 @@ def render_card(
     """Write one card and return its manifest entry."""
     anomaly = dataset_id.endswith("anom")
     label = DATASET_LABELS[dataset_id]
+    if anomaly:
+        label = f"{label} vs. {BASELINE_LABELS[series.baseline]}"
     source_label = SOURCE_LABELS.get(source_id, source_id)
     region_name = series.region_label.split(" (")[0]
     value = series.values[-1]
     value_str = format_value(value, anomaly)
     latest = date.fromisoformat(series.dates[-1])
-    rank = rank_phrase(series)
+    head, head_color = headline(series)
 
     fig = plt.figure(figsize=(CARD_W / DPI, CARD_H / DPI), dpi=DPI, facecolor=BG)
 
@@ -359,30 +463,39 @@ def render_card(
     globe.imshow(render_globe(texture, inside, lat0, lon0), interpolation="none")
     globe.axis("off")
 
-    left = 610
+    left, right = 610, CARD_W - 40
     fig_text(
         fig, left, 62, "CLIMATE DATA EXPLORER", color=ACCENT, fontsize=16, weight="bold"
     )
     fig_text(fig, left, 108, region_name, color=TEXT, fontsize=42, weight="bold")
-    subtitle = f"{label} · {source_label}"
-    if anomaly:
-        subtitle = f"{label} vs. {ANOMALY_BASELINE} · {source_label}"
-    fig_text(fig, left, 142, subtitle, color=MUTED, fontsize=19)
+    fig_text(
+        fig,
+        left,
+        142,
+        f"{label} · {source_label}",
+        max_width=right - left,
+        color=MUTED,
+        fontsize=19,
+    )
     value_color = (WARM if value > 0 else COOL) if anomaly else TEXT
     fig_text(fig, left, 222, value_str, color=value_color, fontsize=64, weight="bold")
     fig_text(
         fig,
         left,
         258,
-        f"{rank} · {latest:%b} {latest.day}, {latest.year}",
-        color=TEXT,
+        f"{head} · {latest:%b} {latest.day}, {latest.year}",
+        max_width=right - left,
+        color=head_color,
         fontsize=18,
+        weight="bold" if head_color != TEXT else "normal",
     )
+    if series.preliminary:
+        fig_text(fig, left, 281, "(preliminary)", color=MUTED, fontsize=14)
 
-    draw_chart(fig_axes(fig, left + 52, 318, CARD_W - left - 92, 248), series, anomaly)
+    draw_chart(fig_axes(fig, left + 52, 318, right - left - 52, 248), series, anomaly)
     fig_text(
         fig,
-        CARD_W - 40,
+        right,
         612,
         "globe-viz.oberbrunner.com",
         color=MUTED,
@@ -400,11 +513,14 @@ def render_card(
 
     lower = label.lower()
     first_year = series.dates[0][:4]
+    when = f"{latest:%b} {latest.day}, {latest.year}"
+    if series.preliminary:
+        when += ", preliminary"
     return {
         "date": series.dates[-1],
         "title": f"{region_name} {lower}: {value_str}",
         "description": (
-            f"{rank} ({source_label}, {latest:%b} {latest.day}, {latest.year}). "
+            f"{head} ({source_label}, {when}). "
             "Explore daily climate data on an interactive 3D globe with "
             "year-over-year charts."
         ),
@@ -422,19 +538,30 @@ def render_dataset(
     maps_dir: Path,
     out_dir: Path,
 ) -> dict[str, dict[str, str]]:
-    """Render every region's card for one (source, dataset); one texture load."""
+    """Render every region's card for one (source, dataset), per baseline."""
     latest = max(date.fromisoformat(s.dates[-1]) for s in all_series)
-    texture = load_texture(source_id, dataset_id, latest, maps_dir)
-    if texture is None:
+    loaded = load_field(source_id, dataset_id, latest, maps_dir)
+    if loaded is None:
         print(f"⚠️  {source_id}/{dataset_id}: no texture near {latest}; skipping")
         return {}
+    field_values, day = loaded
+    anomaly = dataset_id.endswith("anom")
     entries = {}
-    for series in all_series:
-        key = f"{source_id}-{dataset_id}-{series.region}"
-        entries[key] = render_card(
-            source_id, dataset_id, series, texture, out_dir / f"{key}.jpg"
-        )
-        print(f"✓ {key}: {entries[key]['title']}")
+    for baseline in BASELINE_LABELS if anomaly else [REFERENCE_BASELINE]:
+        shift = 0.0
+        if baseline != REFERENCE_BASELINE:
+            shift = baseline_shift(source_id, dataset_id, baseline, day, maps_dir)
+            if shift is None:
+                print(f"⚠️  {source_id}/{dataset_id}: no {baseline} atlas; skipping")
+                continue
+        texture = colorize(field_values + shift, source_id, dataset_id)
+        suffix = "" if baseline == REFERENCE_BASELINE else f"-{baseline}"
+        for series in filter(None, (rebased(s, baseline) for s in all_series)):
+            key = f"{source_id}-{dataset_id}-{series.region}{suffix}"
+            entries[key] = render_card(
+                source_id, dataset_id, series, texture, out_dir / f"{key}.jpg"
+            )
+            print(f"✓ {key}: {entries[key]['title']}")
     return entries
 
 
@@ -461,6 +588,7 @@ def collect_series(
                         dates=ds["dates"],
                         values=ds["values"],
                         preliminary_from=src.get("preliminary_from"),
+                        daily_offsets=ds.get("baseline_daily_offsets", {}),
                     )
                 )
     return grouped
