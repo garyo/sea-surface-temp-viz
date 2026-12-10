@@ -43,8 +43,7 @@ grid.
 **Regional daily tables (the graphs).** For each region and series, the
 1991–2020 offset is the region's 1971–2000 daily climatology (read back from
 the cache as absolute minus anomaly) minus its 1991–2020 daily climatology
-(``baselines.daily_climatology`` of the cached absolute values; Copernicus's
-published series for the whole-globe region, whose cache starts in 2014).
+(``baselines.daily_climatology`` of the cached absolute values).
 OISST's comes from NOAA's two daily climatologies. The pre-industrial table is
 the 1991–2020 table plus the region mean of the reconstructions' step.
 
@@ -246,16 +245,6 @@ RECONSTRUCTIONS = (
         ),
     ),
 )
-
-# Copernicus's daily whole-globe ERA5 2 m temperature (Climate Pulse). Our
-# whole-globe region's cache starts in 2014, so its 1991–2020 climatology is
-# built from this series, which is ERA5's global mean computed as ours is: over
-# 2014 onward the two agree to 0.001 °C day by day.
-C3S_GLOBAL_T2M_URL = (
-    "https://sites.ecmwf.int/data/climatepulse/data/series/"
-    "era5_daily_series_2t_global.csv"
-)
-
 
 # ---------------------------------------------------------------- downloads
 
@@ -881,44 +870,14 @@ def cached_climatology(absolute: CacheSeries, anomaly: CacheSeries) -> np.ndarra
     return np.array([np.mean(by_day[d]) for d in range(baselines.DAYS)])
 
 
-def c3s_global_t2m() -> CacheSeries:
-    """Copernicus's daily whole-globe ERA5 2 m temperature (°C)."""
-    rows = [
-        line.split(",")
-        for line in download(C3S_GLOBAL_T2M_URL).read_text().splitlines()
-        if line[:1].isdigit()
-    ]
-    return {datetime.date.fromisoformat(r[0]): float(r[1]) for r in rows}
-
-
 def era5_daily_offsets(
     series: dict[str, CacheSeries], variable: str, years: tuple[int, int]
 ) -> dict[str, np.ndarray]:
-    """Each region's 1971–2000 minus ``years`` daily climatology, from the cache.
-
-    A day the cache lacks is taken from Copernicus's global series when there
-    is one for the region (the whole globe, whose cache starts in 2014), after
-    checking the two agree where both have data.
-    """
+    """Each region's 1971–2000 minus ``years`` daily climatology, from the cache."""
     out = {}
     for rid in regions.region_ids_for(variable):
         absolute = series[f"era5-{variable}-{rid}"]
         reference = cached_climatology(absolute, series[f"era5-{variable}_anom-{rid}"])
-        if rid == "world" and variable == "t2m":
-            external = c3s_global_t2m()
-            both = [d for d in absolute if d in external]
-            diff = np.array([absolute[d] - external[d] for d in both])
-            if len(both) < 1000 or abs(diff.mean()) > 0.002 or diff.std() > 0.005:
-                raise RuntimeError(
-                    f"cache and Copernicus whole-globe t2m disagree: mean "
-                    f"{diff.mean():+.4f}, s.d. {diff.std():.4f} over {len(both)} days"
-                )
-            print(
-                f"  era5.t2m world: Copernicus series fills days before "
-                f"{min(absolute)}; it matches the cache to {diff.mean():+.4f} °C "
-                f"(s.d. {diff.std():.4f}) over {len(both)} days"
-            )
-            absolute = {**external, **absolute}
         out[rid] = reference - baselines.daily_climatology(absolute, years)
     return out
 

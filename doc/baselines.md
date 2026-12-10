@@ -122,13 +122,7 @@ winter, while dropping most of the weather left in 30 samples.
 **By source:**
 
 - **ERA5** (air temperature and SST): from the region's daily averages in our own
-  record, which covers 1991–2020 for every region except the whole globe.
-- **Whole globe, ERA5 air temperature**: our record for this region starts in 2014,
-  so the days before that come from Copernicus's Climate Pulse series of daily
-  whole-globe ERA5 2 m temperature. It is the same quantity from the same data:
-  over the 4,549 days both have, it matches ours to −0.0002 °C on average with a
-  day-to-day scatter of 0.0005 °C. The build checks that agreement every time it
-  runs.
+  record, which starts in 1982 for every region.
 - **GFS**: GFS anomalies are measured against ERA5's climatologies, so GFS uses
   ERA5's tables. The build checks that GFS's daily-mean anomalies do use the same
   1971–2000 climatology as ERA5's, to 0.001 °C. GFS daily-maximum and
@@ -144,10 +138,12 @@ winter, while dropping most of the weather left in 30 samples.
 ### 3.2 Agreement with Copernicus
 
 For the whole globe, our ERA5 air temperature against 1991–2020 differs from Climate
-Pulse's by −0.0002 °C on average with a scatter of 0.0005 °C (4,714 days from 2014
-to November 2026; at most 0.008 °C on any day), and our absolute temperatures differ
-by the same amounts. That is the same ERA5 data
-averaged the same way, so any difference larger than that would point to a
+Pulse's by less than 0.0001 °C on average with a scatter of 0.0004 °C (16,406 days
+from January 1982 to December 2026; at most 0.008 °C on any day), most of it the
+rounding of Climate Pulse's figures to 0.001 °C. Our absolute temperatures run
+0.0002 °C lower with the same scatter; the anomalies agree more closely because each
+is measured against a climatology built from its own values. That is the same ERA5
+data averaged the same way, so any difference larger than that would point to a
 processing error.
 
 Other sources and regions have no published counterpart to check against, but they
@@ -437,7 +433,7 @@ different:
 | | Copernicus | This site |
 |---|---|---|
 | Data | ERA5 | ERA5 (and OISST, GFS) |
-| 1991–2020 climatology | Daily, 8 harmonics | Same method; matches to 0.0005 °C (s.d.) |
+| 1991–2020 climatology | Daily, 8 harmonics | Same method; matches to 0.0004 °C (s.d.) |
 | Pre-industrial datasets | Berkeley Earth, HadCRUT5, NOAAGlobalTemp | Same |
 | Their versions | Frozen in December 2023 (NOAAGlobalTemp v5.1) | Current releases (§4.2) |
 | Annual step | 0.88 °C | 0.885 °C |
@@ -498,7 +494,7 @@ is crossed by six thousandths of a degree, inside an uncertainty of about a tent
   news can differ slightly from the final one.
 - **Regions differ.** "Global" on this site is 60°S–60°N, because sea-surface
   temperature under sea ice is fixed near freezing and says little. Air
-  temperature also has a "Whole globe" region (from 2014 on), the one to compare
+  temperature also has a "Whole globe" region, the one to compare
   with whole-planet figures such as Copernicus's.
 - **Sources differ.** ERA5, OISST and GFS are different products with different
   1971–2000 climatologies, so their anomalies differ even on the same day. Their
