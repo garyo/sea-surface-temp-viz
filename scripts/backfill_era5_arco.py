@@ -19,12 +19,14 @@ filling the most recent slice.
 
 Usage:
     uv run scripts/backfill_era5_arco.py [--start 2021-01-01] [--workers 8]
+    uv run scripts/backfill_era5_arco.py --variables t2m  # air temp only
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -52,13 +54,14 @@ ARCO_VARS = {
 DEFAULT_START = datetime.date(1982, 1, 1)
 
 
-def open_arco() -> xr.Dataset:
-    """Open the public ARCO-ERA5 zarr with anonymous GCS access."""
+def open_arco(variables: list[str]) -> xr.Dataset:
+    """Open the public ARCO-ERA5 zarr with anonymous GCS access, keeping only
+    the ARCO variables whose short names are in ``variables``."""
     return xr.open_zarr(
         ARCO_ZARR,
         chunks=None,
         storage_options={"token": "anon"},
-    )[list(ARCO_VARS.keys())]
+    )[[arco for arco, short in ARCO_VARS.items() if short in variables]]
 
 
 def build_daily_mean(ds: xr.Dataset, d: datetime.date) -> xr.Dataset:
@@ -75,7 +78,8 @@ def build_daily_mean(ds: xr.Dataset, d: datetime.date) -> xr.Dataset:
     n = day.sizes["time"]
     if n != 24:
         raise RuntimeError(f"Expected 24 hourly steps for {d}, got {n}")
-    mean = day.mean(dim="time", keep_attrs=True).rename(ARCO_VARS)
+    mean = day.mean(dim="time", keep_attrs=True)
+    mean = mean.rename({v: ARCO_VARS[v] for v in mean.data_vars})
     return mean.expand_dims(valid_time=[np.datetime64(d, "ns")])
 
 
@@ -94,7 +98,11 @@ def write_one(
             v: {"zlib": True, "complevel": 4, "dtype": "float32"}
             for v in resampled.data_vars
         }
-        resampled.to_netcdf(out, encoding=encoding)
+        # Write then rename, so an interrupted run never leaves a truncated
+        # file that the skip-if-exists check above would take as complete.
+        part = out.with_name(out.name + ".part")
+        resampled.to_netcdf(part, encoding=encoding)
+        os.replace(part, out)
         return (d, "ok")
     except Exception as e:  # noqa: BLE001 — surface for triage like the CDS variant
         return (d, f"fail: {type(e).__name__}: {e}")
@@ -120,6 +128,15 @@ def main(argv: list[str] | None = None) -> int:
         default=8,
         help="Concurrent GCS readers (each fetches 24 hourly chunks per day)",
     )
+    parser.add_argument(
+        "--variables",
+        nargs="+",
+        choices=list(ARCO_VARS.values()),
+        default=list(ARCO_VARS.values()),
+        help="Variables to fetch (default: all). Days already archived are "
+        "skipped whatever they hold, so fetch a subset only into an archive "
+        "that won't need the rest.",
+    )
     args = parser.parse_args(argv)
 
     args.archive_root.mkdir(parents=True, exist_ok=True)
@@ -127,10 +144,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Backfilling ERA5 from ARCO/GCS: {args.start} → {args.end}")
     print(f"Archive root: {args.archive_root.resolve()}")
     print(f"Workers: {args.workers}")
+    print(f"Variables: {', '.join(args.variables)}")
     print()
 
     print("Opening ARCO zarr...")
-    ds = open_arco()
+    ds = open_arco(args.variables)
     stable_stop = ds.attrs.get("valid_time_stop")
     era5t_stop = ds.attrs.get("valid_time_stop_era5t")
     print(f"  stable ERA5 through:    {stable_stop}")
