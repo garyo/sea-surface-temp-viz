@@ -144,7 +144,8 @@ rounding of Climate Pulse's figures to 0.001 °C. Our absolute temperatures run
 0.0002 °C lower with the same scatter; the anomalies agree more closely because each
 is measured against a climatology built from its own values. That is the same ERA5
 data averaged the same way, so any difference larger than that would point to a
-processing error.
+processing error. The build checks both every time it runs, and stops if either
+differs by more than 0.002 °C on average or scatters by more than 0.005 °C.
 
 Other sources and regions have no published counterpart to check against, but they
 use the same arithmetic.

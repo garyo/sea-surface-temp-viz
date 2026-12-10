@@ -245,6 +245,14 @@ RECONSTRUCTIONS = (
         ),
     ),
 )
+# Copernicus's daily whole-globe ERA5 2 m temperature and its anomaly against
+# 1991–2020 (Climate Pulse): the same data averaged the same way as our world
+# region, so the build holds our values to it (check_against_copernicus).
+C3S_GLOBAL_T2M_URL = (
+    "https://sites.ecmwf.int/data/climatepulse/data/series/"
+    "era5_daily_series_2t_global.csv"
+)
+
 
 # ---------------------------------------------------------------- downloads
 
@@ -870,6 +878,43 @@ def cached_climatology(absolute: CacheSeries, anomaly: CacheSeries) -> np.ndarra
     return np.array([np.mean(by_day[d]) for d in range(baselines.DAYS)])
 
 
+def check_against_copernicus(
+    series: dict[str, CacheSeries], to_1991_2020: np.ndarray
+) -> None:
+    """Stop unless our whole-globe ERA5 air temperature matches Copernicus's
+    Climate Pulse series, both absolute and against 1991–2020 (cached anomaly
+    plus ``to_1991_2020``, the world region's daily offset table). The two
+    agree to the rounding of Copernicus's figures, so a larger difference means
+    a processing error in the cache or the tables."""
+    rows = [
+        line.split(",")
+        for line in download(C3S_GLOBAL_T2M_URL).read_text().splitlines()
+        if line[:1].isdigit()
+    ]
+    published = {
+        datetime.date.fromisoformat(r[0]): (float(r[1]), float(r[3])) for r in rows
+    }
+    absolute, anomaly = series["era5-t2m-world"], series["era5-t2m_anom-world"]
+    days = [d for d in anomaly if d in absolute and d in published]
+    for label, diff in (
+        ("absolute", [absolute[d] - published[d][0] for d in days]),
+        (
+            "vs 1991–2020",
+            [
+                anomaly[d] + to_1991_2020[baselines.day_of_year(d)] - published[d][1]
+                for d in days
+            ],
+        ),
+    ):
+        diff = np.array(diff)
+        summary = f"{diff.mean():+.4f} °C (s.d. {diff.std():.4f}) over {len(days)} days"
+        if len(days) < 10_000 or abs(diff.mean()) > 0.002 or diff.std() > 0.005:
+            raise RuntimeError(
+                f"whole-globe t2m {label} differs from Copernicus by {summary}"
+            )
+        print(f"  era5.t2m world {label} matches Copernicus to {summary}")
+
+
 def era5_daily_offsets(
     series: dict[str, CacheSeries], variable: str, years: tuple[int, int]
 ) -> dict[str, np.ndarray]:
@@ -941,6 +986,7 @@ def write_offsets(cache_path: Path) -> None:
     series = cache_series(cache_io.load_cache(cache_path))
     check_gfs_climatology(series)
     era5 = {v: era5_daily_offsets(series, v, anchor) for v in ("t2m", "sst")}
+    check_against_copernicus(series, era5["t2m"]["world"])
 
     table: baselines.OffsetTable = {}
     for (source, dataset), variable in baselines.ANOMALY_VARIABLE.items():
